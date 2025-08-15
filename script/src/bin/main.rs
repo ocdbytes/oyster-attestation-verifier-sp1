@@ -1,8 +1,15 @@
 use alloy_sol_types::SolType;
 use clap::Parser;
+use oyster_attestation_verifier_contract::SP1Groth16Proof;
 use oyster_lib::PublicValuesStruct;
-use sp1_sdk::{include_elf, ProverClient, SP1Stdin};
-
+use solana_program::pubkey::Pubkey;
+use solana_program_test::{processor, ProgramTest};
+use solana_sdk::{
+    instruction::{AccountMeta, Instruction},
+    signer::Signer,
+    transaction::Transaction,
+};
+use sp1_sdk::{include_elf, ProverClient, SP1Proof, SP1ProofWithPublicValues, SP1Stdin};
 pub const OYSTER_ELF: &[u8] = include_elf!("oyster-program");
 
 /// The arguments for the command.
@@ -16,7 +23,8 @@ struct Args {
     prove: bool,
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     // Setup the logger.
     sp1_sdk::utils::setup_logger();
     dotenv::dotenv().ok();
@@ -81,5 +89,41 @@ fn main() {
         // Verify the proof.
         client.verify(&proof, &vk).expect("failed to verify proof");
         println!("Successfully verified proof!");
+
+        proof.save("proof/proof.bin").expect("failed to save proof");
+
+        verify_proof_on_chain().await;
     }
+}
+
+async fn verify_proof_on_chain() {
+    let proof_with_public_vals =
+        SP1ProofWithPublicValues::load("proof/proof.bin").expect("failed to load proof");
+    let groth16_proof = SP1Groth16Proof {
+        proof: match proof_with_public_vals.proof {
+            SP1Proof::Groth16(proof) => proof.encoded_proof.into_bytes().to_vec(),
+            _ => panic!("expected Groth16 proof"),
+        },
+        sp1_public_inputs: proof_with_public_vals.public_values.to_vec(),
+    };
+    run_verify_instruction(groth16_proof).await;
+}
+
+async fn run_verify_instruction(groth16_proof: SP1Groth16Proof) {
+    let program_id = Pubkey::new_unique();
+    let (banks_client, payer, recent_blockhash) = ProgramTest::new(
+        "fibonacci-verifier-contract",
+        program_id,
+        processor!(oyster_attestation_verifier_contract::process_instruction),
+    )
+    .start()
+    .await;
+    let instruction = Instruction::new_with_borsh(
+        program_id,
+        &groth16_proof,
+        vec![AccountMeta::new(payer.pubkey(), false)],
+    );
+    let mut transaction = Transaction::new_with_payer(&[instruction], Some(&payer.pubkey()));
+    transaction.sign(&[&payer], recent_blockhash);
+    banks_client.process_transaction(transaction).await.unwrap();
 }

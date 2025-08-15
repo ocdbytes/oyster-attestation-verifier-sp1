@@ -3,8 +3,12 @@ members = [
     "lib",
     "program",
     "script",
+    "contract"
 ]
 resolver = "2"
 
 [workspace.dependencies]
 alloy-sol-types = "1.0"
+solana-program = { version = "=2.1.6" }
+solana-program-test = { version = "=2.1.6" }
+solana-sdk = { version = "=2.1.6" }
