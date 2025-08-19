@@ -6,7 +6,7 @@ use oyster_lib::PublicValuesStruct;
 use p384::ecdsa::signature::hazmat::PrehashVerifier;
 use p384::ecdsa::signature::Verifier;
 use p384::ecdsa::{Signature, VerifyingKey};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use x509_cert::der::Decode;
 
 pub fn main() {
@@ -38,7 +38,6 @@ pub fn main() {
     // payload should be in attestation[10..10 + payload_size]
     // signature should be in attestation[12 + payload_size..108 + payload_size]
 
-    // skip fields and simply assert length
     // attestation doc payload is map of size at least 8
     // expected keys: module_id, digest, timestamp, pcrs, certificate, cabundle,
     // public_key, user_data
@@ -59,9 +58,8 @@ pub fn main() {
     assert_eq!(&attestation[offset + 15..offset + 24], b"timestamp");
     // commit the timestamp value
     assert_eq!(attestation[offset + 24], 0x1b); // unsigned int, size 8
-    let pub_input_timestamp = attestation[offset + 25..offset + 33].to_vec().clone();
     println!("Timestamp: {:?}", &attestation[offset + 25..offset + 33]);
-    // sp1_zkvm::io::commit_slice(&attestation[offset + 25..offset + 33]);
+    let pub_input_timestamp = attestation[offset + 25..offset + 33].to_vec().clone();
 
     // extract timestamp for expiry checks, convert from milliseconds to seconds
     let timestamp =
@@ -70,8 +68,16 @@ pub fn main() {
     // assert pcrs key
     assert_eq!(attestation[offset + 33], 0x64); // text of size 4
     assert_eq!(&attestation[offset + 34..offset + 38], b"pcrs");
-    // commit pcrs 0, 1 and 2
-    assert_eq!(attestation[offset + 38], 0xb0); // pcrs is a map of size 16
+    assert!(attestation[offset + 38] == 0xb0 || attestation[offset + 38] == 0xb1); // pcrs is a map of size 16 or 17
+
+    // is there a custom PCR
+    let is_custom = attestation[offset + 38] == 0xb1;
+
+    // hasher for accumulating an image id
+    let mut image_id_hasher = Sha256::new();
+    // bitflags denoting what pcrs are part of the computation
+    // this one has 0, 1, 2 and 16
+    image_id_hasher.update(&((1u32 << 0) | (1 << 1) | (1 << 2) | (1 << 16)).to_be_bytes());
 
     offset += 39;
     assert_eq!(
@@ -83,20 +89,20 @@ pub fn main() {
         ]
     );
     println!("PCR0: {:?}", &attestation[offset + 3..offset + 51]);
+    image_id_hasher.update(&attestation[offset + 3..offset + 51]);
     let pub_input_pcr_0 = attestation[offset + 3..offset + 51].to_vec().clone();
-    // sp1_zkvm::io::commit_slice(&attestation[offset + 3..offset + 51]);
 
     offset += 51;
     assert_eq!(attestation[offset..offset + 3], [0x01, 0x58, 0x30]);
-    let pub_input_pcr_1 = attestation[offset + 3..offset + 51].to_vec().clone();
     println!("PCR1: {:?}", &attestation[offset + 3..offset + 51]);
-    // sp1_zkvm::io::commit_slice(&attestation[offset + 3..offset + 51]);
+    image_id_hasher.update(&attestation[offset + 3..offset + 51]);
+    let pub_input_pcr_1 = attestation[offset + 3..offset + 51].to_vec().clone();
 
     offset += 51;
     assert_eq!(attestation[offset..offset + 3], [0x02, 0x58, 0x30]);
     println!("PCR2: {:?}", &attestation[offset + 3..offset + 51]);
+    image_id_hasher.update(&attestation[offset + 3..offset + 51]);
     let pub_input_pcr_2 = attestation[offset + 3..offset + 51].to_vec().clone();
-    // sp1_zkvm::io::commit_slice(&attestation[offset + 3..offset + 51]);
 
     // skip rest of the pcrs, 3 to 15
     offset += 51;
@@ -126,7 +132,22 @@ pub fn main() {
     offset += 51;
     assert_eq!(attestation[offset..offset + 3], [0x0f, 0x58, 0x30]);
     offset += 51;
+
+    // process custom pcr if exists
+    let mut pub_input_pcr_16 = [0u8; 48].to_vec();
+    if is_custom {
+        assert_eq!(attestation[offset..offset + 3], [0x10, 0x58, 0x30]);
+        println!("PCR16: {:?}", &attestation[offset + 3..offset + 51]);
+        pub_input_pcr_16 = attestation[offset + 3..offset + 51].to_vec().clone();
+        image_id_hasher.update(&attestation[offset + 3..offset + 51]);
+        offset += 51;
+    } else {
+        image_id_hasher.update(&[0u8; 48]);
+    }
     println!("Skipped rest of the pcrs");
+
+    // commit image id
+    let pub_input_image_id = image_id_hasher.finalize().to_vec().clone();
 
     // assert certificate key
     assert_eq!(attestation[offset], 0x6b); // text of size 11
@@ -157,8 +178,8 @@ pub fn main() {
     // last certificate in the list signs the leaf certificate obtained above
 
     // track start of each section so we know where to proceed from after the block
-    offset += 10;
-    let public_input_pub_key = {
+    offset = offset + 10;
+    let pub_input_public_key = {
         // start with the root cert
 
         // parse root cert
@@ -201,7 +222,7 @@ pub fn main() {
         );
         // assert that the pubkey size is 97 in case it changes later
         assert_eq!(pubkey.len(), 97);
-        // sp1_zkvm::io::commit_slice(pubkey);
+        assert_eq!(pubkey[0], 0x04);
 
         // start of next cert that is to be verified
         offset = offset + 3 + size;
@@ -245,14 +266,14 @@ pub fn main() {
             let cert_size =
                 u16::from_be_bytes([attestation[offset + 9], attestation[offset + 10]]) as usize;
             let msg = &attestation[offset + 7..offset + 11 + cert_size];
-            let sig = Signature::from_der(child_cert.signature.raw_bytes()).unwrap();
+            let sig = Signature::from_der(&child_cert.signature.raw_bytes()).unwrap();
             let pubkey = parent_cert
                 .tbs_certificate
                 .subject_public_key_info
                 .subject_public_key
                 .raw_bytes();
-            let vkey = VerifyingKey::from_sec1_bytes(pubkey).unwrap();
-            vkey.verify(msg, &sig).unwrap();
+            let vkey = VerifyingKey::from_sec1_bytes(&pubkey).unwrap();
+            vkey.verify(&msg, &sig).unwrap();
 
             // set up for next iteration
             parent_cert = child_cert;
@@ -290,86 +311,101 @@ pub fn main() {
             attestation[leaf_cert_offset + 7],
         ]) as usize;
         let msg = &attestation[leaf_cert_offset + 4..leaf_cert_offset + 8 + cert_size];
-        let sig = Signature::from_der(leaf_cert.signature.raw_bytes()).unwrap();
+        let sig = Signature::from_der(&leaf_cert.signature.raw_bytes()).unwrap();
         let pubkey = parent_cert
             .tbs_certificate
             .subject_public_key_info
             .subject_public_key
             .raw_bytes();
-        let vkey = VerifyingKey::from_sec1_bytes(pubkey).unwrap();
-        vkey.verify(msg, &sig).unwrap();
-        pubkey.to_vec().clone()
+        let vkey = VerifyingKey::from_sec1_bytes(&pubkey).unwrap();
+        vkey.verify(&msg, &sig).unwrap();
+        pubkey[1..].to_vec().clone()
     };
 
     // assert public_key key
     assert_eq!(attestation[offset], 0x6a); // text of size 10
     assert_eq!(&attestation[offset + 1..offset + 11], b"public_key");
-    // commit public key, expected length of 64 since it is a secp256k1 key
-    assert_eq!(attestation[offset + 11], 0x58); // bytes where one byte length follows
-    assert_eq!(attestation[offset + 12], 0x40); // 64 length
-    println!("Public key: {:?}", &attestation[offset + 13..offset + 77]);
-    let public_input_pub_key_attestation = attestation[offset + 13..offset + 77].to_vec().clone();
-    // sp1_zkvm::io::commit_slice(&attestation[offset + 13..offset + 77]);
+
+    offset = offset + 11;
+
+    // commit public key
+    let pubkey_len = if attestation[offset] >= 0x40 && attestation[offset] <= 0x57 {
+        // length is part of type byte
+        let len = attestation[offset] - 0x40;
+
+        // set offset to start of pubkey
+        offset += 1;
+
+        // return len
+        len as usize
+    } else {
+        // only allow one byte length
+        assert_eq!(attestation[offset], 0x58);
+        let len = attestation[offset + 1] as usize;
+
+        // set offset to start of pubkey
+        offset += 2;
+
+        // return len
+        len
+    };
+
+    println!(
+        "Public key: {pubkey_len} bytes: {:?}",
+        &attestation[offset..offset + pubkey_len]
+    );
+    let pub_input_public_key_len = pubkey_len as u8;
+    let pub_input_public_key_attestation =
+        attestation[offset..offset + pubkey_len].to_vec().clone();
+
+    offset = offset + pubkey_len;
 
     // assert user_data key
-    assert_eq!(attestation[offset + 77], 0x69); // text of size 9
-    assert_eq!(&attestation[offset + 78..offset + 87], b"user_data");
+    assert_eq!(attestation[offset], 0x69); // text of size 9
+    assert_eq!(&attestation[offset + 1..offset + 10], b"user_data");
     // commit user data
     // handle cases up to 65536 size
-    // Ensure we have enough bytes to read the user_data type byte
-    assert!(attestation.len() > offset + 87);
-    let (user_data_size, user_data) = {
-        if attestation[offset + 87] == 0xf6 {
-            // empty
-            (0, Vec::new())
-        } else if attestation[offset + 87] == 0x58 {
-            // one byte length follows
-            // Ensure we have enough bytes to read the length byte
-            assert!(attestation.len() > offset + 88);
-            let size = attestation[offset + 88] as u16;
-            // Ensure we have enough bytes to read the data
-            assert!(attestation.len() >= offset + 89 + size as usize);
+    let (user_data_size, user_data) = if attestation[offset + 10] == 0xf6 {
+        // empty
+        (0, [].as_slice())
+    } else if attestation[offset + 10] >= 0x40 && attestation[offset + 10] <= 0x57 {
+        // length is part of type byte
+        let size = (attestation[offset + 10] - 0x40) as u16;
 
-            (
-                size,
-                attestation[offset + 89..offset + 89 + size as usize].to_vec(),
-            )
-        } else {
-            // only allow 2 byte lengths as max
-            // technically, this is already enforced by COSE doc size parsing
-            assert_eq!(attestation[offset + 87], 0x59);
-            // Ensure we have enough bytes to read the two length bytes
-            assert!(attestation.len() > offset + 89);
+        (size, &attestation[offset + 11..offset + 11 + size as usize])
+    } else if attestation[offset + 10] == 0x58 {
+        // one byte length follows
+        let size = attestation[offset + 11] as u16;
 
-            let size = u16::from_be_bytes([attestation[offset + 88], attestation[offset + 89]]);
-            // Ensure we have enough bytes to read the data
-            assert!(attestation.len() >= offset + 90 + size as usize);
+        (size, &attestation[offset + 12..offset + 12 + size as usize])
+    } else {
+        // only allow 2 byte lengths as max
+        // technically, this is already enforced by COSE doc size parsing
+        assert_eq!(attestation[offset + 10], 0x59);
 
-            (
-                size,
-                attestation[offset + 90..offset + 90 + size as usize].to_vec(),
-            )
-        }
+        let size = u16::from_be_bytes([attestation[offset + 11], attestation[offset + 12]]);
+
+        (size, &attestation[offset + 13..offset + 13 + size as usize])
     };
     println!("User data: {} bytes: {:?}", user_data_size, user_data);
     // commit 2 byte length, then data
-    // sp1_zkvm::io::commit_slice(&user_data_size.to_be_bytes());
-    // sp1_zkvm::io::commit_slice(&user_data);
+    let pub_input_user_data_size = user_data_size.to_be_bytes().to_vec().clone();
+    let pub_input_user_data = user_data.to_vec().clone();
 
     // prepare COSE verification hash
     let mut hasher = sha2::Sha384::new();
     // array with 4 elements
-    hasher.update([0x84]);
+    hasher.update(&[0x84]);
     // context field length
-    hasher.update([0x6a]);
+    hasher.update(&[0x6a]);
     // context field
     hasher.update("Signature1");
     // body_protected
-    hasher.update([0x44, 0xa1, 0x01, 0x38, 0x22]);
+    hasher.update(&[0x44, 0xa1, 0x01, 0x38, 0x22]);
     // empty aad
-    hasher.update([0x40]);
+    hasher.update(&[0x40]);
     // payload length
-    hasher.update([0x59, attestation[8], attestation[9]]);
+    hasher.update(&[0x59, attestation[8], attestation[9]]);
     // payload
     hasher.update(&attestation[10..10 + payload_size]);
     let hash = hasher.finalize();
@@ -396,16 +432,18 @@ pub fn main() {
 
     verifying_key.verify_prehash(&hash, &signature).unwrap();
 
-    println!("Done!");
     let bytes = PublicValuesStruct::abi_encode(&PublicValuesStruct {
         timestamp: pub_input_timestamp.into(),
         PCR0: pub_input_pcr_0.into(),
         PCR1: pub_input_pcr_1.into(),
         PCR2: pub_input_pcr_2.into(),
-        pub_key: public_input_pub_key.into(),
-        pub_key_attestation: public_input_pub_key_attestation.into(),
-        user_data_size: user_data_size.to_be_bytes().into(),
-        user_data: user_data.into(),
+        PCR16: pub_input_pcr_16.into(),
+        image_id: pub_input_image_id.into(),
+        pub_key: pub_input_public_key.into(),
+        pub_key_attestation: pub_input_public_key_attestation.into(),
+        public_key_len: pub_input_public_key_len.to_be_bytes().into(),
+        user_data_size: pub_input_user_data_size.into(),
+        user_data: pub_input_user_data.into(),
     });
     sp1_zkvm::io::commit_slice(&bytes);
 }

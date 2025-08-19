@@ -59,6 +59,9 @@ async fn main() {
             PCR0,
             PCR1,
             PCR2,
+            PCR16,
+            image_id,
+            public_key_len,
             pub_key,
             pub_key_attestation,
             user_data_size,
@@ -68,6 +71,9 @@ async fn main() {
         println!("PCR0: {:?}", PCR0);
         println!("PCR1: {:?}", PCR1);
         println!("PCR2: {:?}", PCR2);
+        println!("PCR16: {:?}", PCR16);
+        println!("image_id: {:?}", image_id);
+        println!("public_key_len: {:?}", public_key_len);
         println!("pub_key: {:?}", pub_key);
         println!("pub_key_attestation: {:?}", pub_key_attestation);
         println!("user_data_size: {:?}", user_data_size);
